@@ -69,7 +69,7 @@ export const SCHEMA = [
   { k: 'trimOld', type: 'bool', def: true, label: 'Trim old tool outputs from history', hint: 'Saves tokens by truncating older file/log outputs while keeping recent turns intact.' },
   { title: 'Agent Permissions' },
   { k: 'approveWrites', type: 'bool', def: false, label: 'Ask approval before writing / editing files', hint: 'Off = commit immediately after writing. "Auto-approve" above still bypasses prompts.' },
-  { k: 'workBranch', type: 'select', def: 'agent', opts: [['agent', 'Create agent/… branch (safe)'], ['default', 'Commit directly to default branch']], label: 'Commit target' },
+  { k: 'workBranch', type: 'select', def: 'agent', opts: [['agent', 'Ask before creating task branch (safe)'], ['auto', 'Auto-create task branch without asking'], ['default', 'Commit directly to default branch']], label: 'Commit target' },
   { k: 'allowDelete', type: 'bool', def: true, label: 'Allow deleting files' },
   { k: 'allowWorkflow', type: 'bool', def: true, label: 'Allow GitHub Actions / Pull Requests' },
   { title: 'Read / Search Limits' },

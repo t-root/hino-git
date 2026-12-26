@@ -50,9 +50,20 @@ export function initUniverse() {
   const canvas = document.createElement('canvas');
   canvas.id = 'bg3d';
   document.body.prepend(canvas);
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-  renderer.setClearColor(0x000000, 1);
+  let renderer = null, contextLost = false;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'default' });
+  } catch {
+    try { renderer = new THREE.WebGLRenderer({ canvas, antialias: false }); } catch { renderer = null; }
+  }
+  if (renderer) {
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setClearColor(0x000000, 1);
+    canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); contextLost = true; });
+    canvas.addEventListener('webglcontextrestored', () => { contextLost = false; });
+  } else {
+    canvas.remove();
+  }
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(65, 1, 0.1, 30000);
   const HOME_Z = 56;
@@ -654,7 +665,7 @@ export function initUniverse() {
   };
 
   const resize = () => {
-    renderer.setSize(innerWidth, innerHeight, false);
+    renderer?.setSize(innerWidth, innerHeight, false);
     css.setSize(innerWidth, innerHeight);
     camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
     lineMats.forEach((m) => m.resolution.set(innerWidth, innerHeight));
@@ -738,7 +749,7 @@ export function initUniverse() {
       if (hoveredNode) hoveredNode.scale.copy(hoveredNode.userData.base).multiplyScalar(1.15);
     } else hoveredNode = null;
     sprites.forEach((s) => { s.material.opacity += (s.userData.target - s.material.opacity) * 0.12; });
-    renderer.render(scene, camera);
+    if (renderer && !contextLost) renderer.render(scene, camera);
     css.render(scene, camera);
     requestAnimationFrame(loop);
   })();

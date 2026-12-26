@@ -2,13 +2,15 @@
 import { mountAgent } from './chat.js';
 import { uiAlert, uiConfirm, uiPrompt } from './modal.js';
 import { KEEP_FILE, isKeepFile, encPath, normalizeRepoPath, ancestorKeepPaths } from './gitkeep.js';
-import { loadDrafts, putDraft, deleteDraft, clearDrafts } from './drafts.js';
+import { loadDrafts, putDraft, deleteDraft, clearDrafts, gitBlobSha, saveLocalHead } from './drafts.js';
 import { highlightCode } from './diff.js';
 import { openPushReviewModal, openHistoryModal, openGlobalSearchModal, openHubModal, openQuickOpenModal, openMoveModal, openUploadModal } from './gitpanels.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const b64enc = (s) => btoa(unescape(encodeURIComponent(s)));
 const b64dec = (s) => decodeURIComponent(escape(atob(s.replace(/\n/g, ''))));
+const ICO_UPLOAD = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M12 15V4"/><path d="M6.5 9.5L12 4l5.5 5.5"/><path d="M4 16v4h16v-4"/></svg>';
+const ICO_DOWNLOAD = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M12 4v11"/><path d="M6.5 10.5L12 16l5.5-5.5"/><path d="M4 16v4h16v-4"/></svg>';
 
 // panel holo trong không gian 3D: thanh tiêu đề (bấm vào thanh tiêu đề để camera bay tới nhìn rõ 1:1) + thân
 let holoIdx = 0;
@@ -28,7 +30,7 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
   let rp = `/repos/${repo.full_name}`;
   let repoKey = repo.full_name;
   const main = repo.default_branch;
-  const st = { files: [], remoteFiles: [], shas: {}, drafts: new Map(), open: [], active: null, open_dirs: new Set(['']), shut: new Set(), all: false, multi: true, filter: '', truncated: false, branch: main, pr: '' };
+  const st = { files: [], remoteFiles: [], shas: {}, drafts: new Map(), status: new Map(), open: [], active: null, open_dirs: new Set(['']), shut: new Set(), all: false, multi: true, filter: '', truncated: false, branch: main, pr: '' };
 
   const host = document.createElement('div');
   host.innerHTML = `
@@ -40,7 +42,7 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
       <span id="ws-run" class="muted"></span><span id="ws-pr"></span>
       <span class="grow"></span>
     </header>
-    <aside class="ws-tree"><div class="ws-tools"><input id="ws-filter" placeholder="Filter files..." /><button type="button" id="ws-new-file" class="ws-act" title="New file (staged in IndexedDB)">+F</button><button type="button" id="ws-new-dir" class="ws-act" title="New folder (staged in IndexedDB)">+D</button><button type="button" id="ws-upload" class="ws-act" title="Upload files or folder from computer">↑</button><input type="file" id="ws-upload-in" multiple hidden /><input type="file" id="ws-upload-dir" webkitdirectory multiple hidden /></div><div class="ws-quick"><button type="button" id="ws-search" title="Search in files (Ctrl+Shift+F)">Search</button><button type="button" id="ws-history" title="Commit history & restore">History</button><button type="button" id="ws-hub" title="Pull Requests, Issues & Actions">Hub</button><button type="button" id="ws-sync" title="Sync / Pull latest from GitHub">Sync</button></div><div id="ws-pushbar" class="ws-pushbar" hidden><span id="ws-pending" class="muted grow"></span><button type="button" id="ws-discard" title="Discard all unpushed local changes">Discard</button><button type="button" id="ws-push" class="primary">Push</button></div><div id="ws-files" class="files"></div><div id="ws-agent" class="ws-agent"></div><svg class="ws-link"><path class="lk-base" id="ws-link-b"/><path class="lk-pulse" id="ws-link-p"/></svg></aside>
+    <aside class="ws-tree"><div class="ws-tools"><input id="ws-filter" placeholder="Filter files..." /><button type="button" id="ws-new-file" class="ws-act" title="New file (staged in IndexedDB)">+F</button><button type="button" id="ws-new-dir" class="ws-act" title="New folder (staged in IndexedDB)">+D</button><button type="button" id="ws-upload" class="ws-act" title="Upload files or folder from computer" aria-label="Upload">${ICO_UPLOAD}</button><input type="file" id="ws-upload-in" multiple hidden /><input type="file" id="ws-upload-dir" webkitdirectory multiple hidden /></div><div class="ws-quick"><button type="button" id="ws-search" title="Search in files (Ctrl+Shift+F)">Search</button><button type="button" id="ws-history" title="Commit history & restore">History</button><button type="button" id="ws-hub" title="Pull Requests, Issues & Actions">Hub</button><button type="button" id="ws-sync" title="Sync / Pull latest from GitHub">Sync</button></div><div id="ws-pushbar" class="ws-pushbar" hidden><span id="ws-pending" class="muted grow"></span><button type="button" id="ws-discard" title="Discard all unpushed local changes">Discard</button><button type="button" id="ws-push" class="primary">Push</button></div><div id="ws-files" class="files"></div><div id="ws-wire-hub" class="ws-wire-hub" hidden></div><div id="ws-agent" class="ws-agent"></div><svg class="ws-link"><path class="lk-base" id="ws-link-b"/><path class="lk-pulse" id="ws-link-p"/></svg></aside>
     <section class="ws-edit">
       <div id="ws-tabs" class="tabs"></div>
       <div id="ws-bar" class="bar"></div>
@@ -178,8 +180,35 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
   $('#ws-main').onclick = () => switchBranch(main);
   $('#ws-filter').oninput = (e) => { st.filter = e.target.value.toLowerCase(); renderTree(); };
 
-  // ---------- lưu tạm cục bộ (IndexedDB) + Push gom 1 commit ----------
+  // ---------- mô phỏng repo local (IndexedDB working tree) vs repo remote (GitHub HEAD tree) ----------
+  function recomputeGitStatus() {
+    const map = new Map();
+    const cleanPaths = [];
+    for (const [p, d] of st.drafts) {
+      const remoteSha = st.shas[p] || '';
+      if (d.op === 'delete') {
+        if (!remoteSha) { cleanPaths.push(p); continue; }
+        map.set(p, { code: 'D', localSha: '', remoteSha, draft: d });
+        continue;
+      }
+      if (d.op === 'upsert') {
+        if (remoteSha && d.localSha && d.localSha === remoteSha) {
+          // Nội dung local khớp từng byte với SHA trên GitHub => không còn thay đổi, tự dọn khỏi working tree
+          cleanPaths.push(p);
+          continue;
+        }
+        map.set(p, { code: remoteSha ? 'M' : 'A', localSha: d.localSha || '', remoteSha, draft: d });
+      }
+    }
+    for (const p of cleanPaths) {
+      st.drafts.delete(p);
+      deleteDraft(repoKey, st.branch, p).catch(() => {});
+    }
+    st.status = map;
+  }
+
   function rebuildFiles() {
+    recomputeGitStatus();
     const byPath = new Map();
     for (const f of st.remoteFiles) byPath.set(f.path, f);
     for (const [p, d] of st.drafts) {
@@ -191,9 +220,8 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
 
   function visiblePendingCount() {
     let n = 0;
-    for (const [p, d] of st.drafts) {
-      if (d.op === 'delete' && !st.shas[p]) continue;
-      if (d.op === 'delete' && isKeepFile(p)) {
+    for (const [p, info] of st.status) {
+      if (info.code === 'D' && isKeepFile(p)) {
         // Nếu thư mục vẫn còn file khác => chỉ là dọn .gitkeep nội bộ; nếu thư mục không còn gì => người dùng vừa xoá thư mục trống
         const dirPrefix = p.slice(0, -KEEP_FILE.length);
         if (st.files.some((f) => f.path.startsWith(dirPrefix))) continue;
@@ -202,6 +230,8 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
     }
     return n;
   }
+
+  const isTabDirty = (tab) => !!(tab && !tab.loading && !tab.error && (st.status.has(tab.path) || tab.localNew || (!tab.binary && tab.text !== tab.orig)));
 
   let pushing = false;
   function renderPushBar() {
@@ -213,11 +243,19 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
     if (btn) { btn.disabled = pushing || n === 0; btn.textContent = pushing ? 'Pushing...' : `Push (${n})`; }
     if (disc) disc.disabled = pushing || n === 0;
     for (const f of filePanels.values()) {
+      const dirty = isTabDirty(f.tab);
       const pb = f.el.querySelector('[data-push]');
-      if (pb) pb.disabled = pushing || n === 0;
+      if (pb) { pb.hidden = !dirty; pb.disabled = pushing || !dirty; }
+      const rb = f.el.querySelector('[data-revert]');
+      if (rb) { rb.hidden = !dirty; rb.disabled = pushing || !dirty; }
     }
-    const cb = $('#ws-commit');
-    if (cb) cb.disabled = pushing || n === 0;
+    const cb = $('#ws-commit'), rcb = $('#ws-revert');
+    if (cb || rcb) {
+      const activeTab = st.open.find((t) => t.path === st.active);
+      const dirty = isTabDirty(activeTab);
+      if (cb) { cb.hidden = !dirty; cb.disabled = pushing || !dirty; }
+      if (rcb) { rcb.hidden = !dirty; rcb.disabled = pushing || !dirty; }
+    }
   }
 
   async function stageCleanupAncestorGitkeeps(targetPath) {
@@ -242,7 +280,7 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
     const p = tab.path;
     const keep = tab.localNew || tab.text !== tab.orig;
     if (keep) {
-      st.drafts.set(p, { path: p, op: 'upsert', content: tab.text, updatedAt: Date.now() });
+      st.drafts.set(p, { path: p, op: 'upsert', content: tab.text, baseSha: st.shas[p] || '', updatedAt: Date.now() });
     } else {
       st.drafts.delete(p);
     }
@@ -250,11 +288,114 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
     renderPushBar();
     renderTree();
     clearTimeout(draftTimers.get(p));
-    draftTimers.set(p, setTimeout(() => {
+    draftTimers.set(p, setTimeout(async () => {
       draftTimers.delete(p);
-      if (keep) putDraft(repoKey, st.branch, p, 'upsert', tab.text).catch(() => {});
-      else deleteDraft(repoKey, st.branch, p).catch(() => {});
+      if (keep) {
+        try {
+          const rec = await putDraft(repoKey, st.branch, p, 'upsert', tab.text, '', false, st.shas[p] || '');
+          if (st.drafts.has(p)) st.drafts.set(p, rec);
+          if (st.headSha) saveLocalHead(repoKey, st.branch, st.headSha).catch(() => {});
+          rebuildFiles();
+          renderPushBar();
+          renderTree();
+        } catch { /* bỏ qua */ }
+      } else {
+        deleteDraft(repoKey, st.branch, p).catch(() => {});
+      }
     }, 200));
+  }
+
+  // Ghi/staging thay đổi vào repo local (IndexedDB) — dùng chung cho HINO AI và các thao tác workspace
+  async function stageLocalWrite(path, content) {
+    const p = normalizeRepoPath(path);
+    if (!p) throw new Error('Invalid path');
+    clearTimeout(draftTimers.get(p));
+    draftTimers.delete(p);
+    const localSha = await gitBlobSha(content, false);
+    const remoteSha = st.shas[p] || '';
+    if (remoteSha && localSha === remoteSha) {
+      st.drafts.delete(p);
+      await deleteDraft(repoKey, st.branch, p);
+    } else {
+      const rec = await putDraft(repoKey, st.branch, p, 'upsert', content, '', false, remoteSha);
+      st.drafts.set(p, rec);
+      if (st.headSha) saveLocalHead(repoKey, st.branch, st.headSha).catch(() => {});
+      if (!isKeepFile(p)) await stageCleanupAncestorGitkeeps(p);
+    }
+    const ps = p.split('/');
+    for (let i = 1; i < ps.length; i++) st.open_dirs.add(ps.slice(0, i).join('/'));
+    rebuildFiles();
+    renderPushBar();
+    renderTree();
+    const fp = filePanels.get(p);
+    if (fp && !fp.animating) {
+      fp.tab.text = content;
+      fp.tab.localNew = !st.shas[p];
+      paintPanel(fp);
+    }
+    const openTab = st.open.find((t) => t.path === p);
+    if (openTab) {
+      openTab.text = content;
+      openTab.localNew = !st.shas[p];
+      if (st.active === p) renderCode();
+      renderTabs();
+    }
+    return { path: p, status: st.status.get(p)?.code || 'clean', localSha };
+  }
+
+  async function stageLocalMkdir(dirPath) {
+    const dir = normalizeRepoPath(dirPath);
+    if (!dir) throw new Error('Invalid folder path');
+    const keepPath = `${dir}/${KEEP_FILE}`;
+    const rec = await putDraft(repoKey, st.branch, keepPath, 'upsert', '', '', false, st.shas[keepPath] || '');
+    st.drafts.set(keepPath, rec);
+    await stageCleanupAncestorGitkeeps(dir);
+    const ps = dir.split('/');
+    for (let i = 1; i <= ps.length; i++) st.open_dirs.add(ps.slice(0, i).join('/'));
+    rebuildFiles();
+    renderPushBar();
+    renderTree();
+    return dir;
+  }
+
+  async function stageLocalDelete(path) {
+    const p = normalizeRepoPath(path);
+    if (!p) throw new Error('Invalid path');
+    clearTimeout(draftTimers.get(p));
+    draftTimers.delete(p);
+    if (st.shas[p]) {
+      const rec = await putDraft(repoKey, st.branch, p, 'delete', '', '', false, st.shas[p]);
+      st.drafts.set(p, rec);
+    } else {
+      st.drafts.delete(p);
+      await deleteDraft(repoKey, st.branch, p);
+    }
+    closeFilePanel(p);
+    if (st.open.some((t) => t.path === p)) closeTab(p);
+    rebuildFiles();
+    renderPushBar();
+    renderTree();
+    return p;
+  }
+
+  async function readLocalFile(path) {
+    const p = normalizeRepoPath(path);
+    const fp = filePanels.get(p);
+    if (fp && !fp.tab.loading && !fp.tab.error && !fp.tab.binary && fp.tab.text !== undefined) {
+      return { text: fp.tab.text, sha: st.shas[p] || '', local: st.status.has(p) };
+    }
+    const d = st.drafts.get(p);
+    if (d) {
+      if (d.op === 'delete') return { deleted: true };
+      if (d.op === 'upsert') {
+        if (d.isBase64) return { binary: true };
+        if (!d.blobSha) return { text: d.content ?? '', sha: d.localSha || '', local: true };
+      }
+    }
+    const remote = await getRemoteText(p);
+    if (remote === null) return { binary: true };
+    if (st.shas[p]) return { text: remote, sha: st.shas[p], local: false };
+    return null;
   }
 
   async function createNewFile(prefix = '') {
@@ -527,8 +668,13 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
       } else {
         content = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
       }
-      st.drafts.set(path, { path, op: 'upsert', content, blobSha: '', isBase64, updatedAt: Date.now() });
-      await putDraft(repoKey, st.branch, path, 'upsert', content, '', isBase64);
+      const localSha = await gitBlobSha(content, isBase64);
+      if (st.shas[path] && localSha === st.shas[path]) {
+        // Nội dung file upload trùng hệt bản trên GitHub => bỏ qua, không đánh dấu thay đổi
+        continue;
+      }
+      const rec = await putDraft(repoKey, st.branch, path, 'upsert', content, '', isBase64, st.shas[path] || '');
+      st.drafts.set(path, rec);
       await stageCleanupAncestorGitkeeps(path);
       const ps = path.split('/');
       for (let i = 1; i < ps.length; i++) st.open_dirs.add(ps.slice(0, i).join('/'));
@@ -947,10 +1093,10 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
   const isAct = (f) => (st.multi ? filePanels.has(f) : st.active === f);
   let rowI = 0;
   function dirtySets() {
-    const files = new Set(), dirs = new Set();
-    for (const [p, d] of st.drafts) {
-      if (d.op !== 'upsert') continue;
-      if (!isKeepFile(p)) files.add(p);
+    const files = new Map(), dirs = new Set();
+    for (const [p, info] of st.status) {
+      if (info.code === 'D') continue;
+      if (!isKeepFile(p)) files.set(p, info.code);
       const parts = p.split('/');
       for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/'));
     }
@@ -966,7 +1112,8 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
       if (open) h += renderNode(child, path + '/', depth + 1, force, dirty);
     }
     for (const f of n.files.sort()) {
-      h += `<div class="fn file ${isAct(f) ? 'act' : ''}${dirty.files.has(f) ? ' dirty' : ''}" draggable="true" style="--i:${Math.min(rowI++, 45)};padding-left:${depth * 14 + 8}px${filePanels.get(f)?.color ? ';--wc:' + filePanels.get(f).color : ''}" data-file="${esc(f)}"><span class="fn-lbl">${esc(f.split('/').pop())}</span><span class="dir-acts"><button type="button" data-mf="${esc(f)}" title="Move / Rename file ${esc(f)}">→</button><button type="button" class="del" data-df="${esc(f)}" title="Delete file ${esc(f)}">×</button></span></div>`;
+      const stCode = dirty.files.get(f) || '';
+      h += `<div class="fn file ${isAct(f) ? 'act' : ''}${stCode ? ' dirty' : ''}" draggable="true" style="--i:${Math.min(rowI++, 45)};padding-left:${depth * 14 + 8}px${filePanels.get(f)?.color ? ';--wc:' + filePanels.get(f).color : ''}" data-file="${esc(f)}"><span class="fn-lbl">${esc(f.split('/').pop())}</span>${stCode ? `<span class="git-st ${stCode.toLowerCase()}" title="${stCode === 'A' ? 'Added (local)' : 'Modified (local)'}">${stCode}</span>` : ''}<span class="dir-acts"><button type="button" data-mf="${esc(f)}" title="Move / Rename file ${esc(f)}">→</button><button type="button" class="del" data-df="${esc(f)}" title="Delete file ${esc(f)}">×</button></span></div>`;
     }
     return h;
   }
@@ -1110,14 +1257,14 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
     if (tab.loading) { bar.innerHTML = ''; wrap.innerHTML = '<div class="empty">Loading...</div>'; return; }
     if (tab.error) { bar.innerHTML = ''; wrap.innerHTML = `<div class="empty err">${esc(tab.error)}</div>`; return; }
     if (tab.binary) {
-      bar.innerHTML = `<span class="muted grow">${esc(tab.path)} (${tab.size} B)</span><button type="button" data-copy title="Copy file path">Copy</button><button type="button" data-dl title="Download file">↓</button>`;
+      bar.innerHTML = `<span class="muted grow">${esc(tab.path)} (${tab.size} B)</span><button type="button" data-copy title="Copy file path">Copy</button><button type="button" data-dl title="Download file" aria-label="Download">${ICO_DOWNLOAD}</button>`;
       bar.querySelector('[data-copy]').onclick = () => navigator.clipboard?.writeText(tab.path);
       bar.querySelector('[data-dl]').onclick = () => downloadTab(tab);
       wrap.innerHTML = tab.image ? `<div class="imgview"><img src="${tab.image}" alt="${esc(tab.path)}" draggable="false"></div>` : `<div class="empty">Binary file (${tab.size} bytes), preview unavailable.</div>`;
       return;
     }
-    const isDirty = tab.localNew || tab.text !== tab.orig;
-    bar.innerHTML = `<span class="muted grow" data-stat>${tab.text.split('\n').length}L · ${isDirty ? 'unpushed' : 'synced'}</span><button type="button" data-find title="Find & Replace (Ctrl+F)">Find</button><button type="button" data-copy title="Copy file path">Copy</button><button type="button" data-dl title="Download file">↓</button><button type="button" data-revert ${isDirty ? '' : 'disabled'}>${tab.localNew ? 'Del' : 'Revert'}</button><button type="button" class="primary" data-push ${visiblePendingCount() ? '' : 'disabled'}>Push</button>`;
+    const isDirty = isTabDirty(tab);
+    bar.innerHTML = `<span class="muted grow" data-stat>${tab.text.split('\n').length}L · ${isDirty ? 'unpushed' : 'synced'}</span><button type="button" data-find title="Find & Replace (Ctrl+F)">Find</button><button type="button" data-copy title="Copy file path">Copy</button><button type="button" data-dl title="Download file" aria-label="Download">${ICO_DOWNLOAD}</button><button type="button" data-revert ${isDirty ? '' : 'hidden'} ${pushing || !isDirty ? 'disabled' : ''}>${tab.localNew ? 'Del' : 'Revert'}</button><button type="button" class="primary" data-push ${isDirty ? '' : 'hidden'} ${pushing || !isDirty ? 'disabled' : ''}>Push</button>`;
 
     const findBar = document.createElement('div');
     findBar.className = 'ws-find';
@@ -1137,10 +1284,12 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
       ln.textContent = lines();
       syncHL();
       scheduleFileDraft(tab);
-      const dirtyNow = tab.localNew || tab.text !== tab.orig;
+      const dirtyNow = isTabDirty(tab);
       stat.textContent = `${tab.text.split('\n').length}L · ${dirtyNow ? 'unpushed' : 'synced'}`;
-      revBtn.disabled = !dirtyNow;
-      pushBtn.disabled = !visiblePendingCount();
+      revBtn.hidden = !dirtyNow;
+      revBtn.disabled = pushing || !dirtyNow;
+      pushBtn.hidden = !dirtyNow;
+      pushBtn.disabled = pushing || !dirtyNow;
     };
     const fq = findBar.querySelector('[data-fq]'), fr = findBar.querySelector('[data-fr]');
     const openFind = () => { findBar.hidden = false; fq.focus(); fq.select(); };
@@ -1219,10 +1368,157 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
   function closeFilePanel(path) {
     const fp = filePanels.get(path);
     if (!fp) return;
+    fp.animating = false;
     fp.wire?.remove(); fp.stub?.remove(); fp.pulse?.remove(); fp.pulseStub?.remove(); sp.removePanel(fp.o); els.splice(els.indexOf(fp.el), 1);
     filePanels.delete(path);
     layout(); // xếp lại cho khít
     renderTree();
+  }
+
+  // Hiệu ứng AI sửa code trực tiếp trên khung file: tự mở, cuộn tới đúng đoạn cần sửa, xoá code cũ rồi gõ code mới
+  async function animateAiEdit(path, before, after, signal) {
+    if (!path || isKeepFile(path) || !st.multi) return;
+    const ps = path.split('/');
+    for (let i = 1; i < ps.length; i++) st.open_dirs.add(ps.slice(0, i).join('/'));
+    st.work = { path, until: performance.now() + 12000 };
+    renderTree();
+
+    const remoteOrig = st.shas[path] ? ((await getRemoteText(path)) ?? before) : '';
+    let fp = filePanels.get(path);
+    if (!fp) {
+      const body = document.createElement('div');
+      body.className = 'ws-edit';
+      body.innerHTML = '<div class="bar"></div><div class="codewrap"></div>';
+      const o = mkPanel(path.split('/').pop(), 600, 700, body, { pos: [0, 0, 0] });
+      const el = o.element;
+      fp = { o, el, tab: { path, text: before, orig: remoteOrig, localNew: !st.shas[path], loading: false, error: null, binary: false }, revealed: true, born: performance.now() };
+      el.classList.remove('pn-wait'); el.classList.add('pn-in');
+      filePanels.set(path, fp);
+      el.querySelector('.holo-bar').insertAdjacentHTML('beforeend', '<b class="grow"></b><b data-x style="cursor:pointer;padding:0 4px" title="Close">×</b>');
+      el.querySelector('[data-x]').onclick = (e) => { e.stopPropagation(); closeFilePanel(path); };
+      layout();
+      paintPanel(fp);
+      renderTree();
+    } else {
+      u.raisePanel(fp.o);
+      fp.revealed = true;
+      fp.el.classList.remove('pn-wait');
+      fp.el.classList.add('pn-in');
+      const keepOrig = fp.tab.orig !== undefined ? fp.tab.orig : remoteOrig;
+      Object.assign(fp.tab, { text: before, orig: keepOrig, localNew: !st.shas[path], loading: false, error: null, binary: false });
+      paintPanel(fp);
+    }
+
+    const wrap = fp.el.querySelector('.codewrap');
+    const ta = wrap?.querySelector('textarea'), ln = wrap?.querySelector('.ln'), hl = wrap?.querySelector('.hl');
+    if (!ta || !ln || !hl) return;
+
+    // Tìm chính xác đoạn thay đổi giữa before và after
+    let pLen = 0;
+    const minLen = Math.min(before.length, after.length);
+    while (pLen < minLen && before.charCodeAt(pLen) === after.charCodeAt(pLen)) pLen++;
+    let sLen = 0;
+    while (sLen < minLen - pLen && before.charCodeAt(before.length - 1 - sLen) === after.charCodeAt(after.length - 1 - sLen)) sLen++;
+    const prefix = before.slice(0, pLen);
+    const oldPart = before.slice(pLen, before.length - sLen);
+    const newPart = after.slice(pLen, after.length - sLen);
+    const suffix = before.slice(before.length - sLen);
+
+    const preHtml = highlightCode(prefix, path);
+    const sufHtml = highlightCode(suffix, path);
+    const baseLine = prefix.split('\n').length - 1;
+    const lh = parseFloat(getComputedStyle(ta).lineHeight) || 20.15;
+    const scrollToLine = (lineIdx) => {
+      const top = Math.max(0, lineIdx * lh - ta.clientHeight * 0.35);
+      ta.scrollTop = top; ln.scrollTop = top; hl.scrollTop = top;
+    };
+    let lastLines = -1;
+    const syncLines = (text) => {
+      const n = text.split('\n').length;
+      if (n !== lastLines) {
+        lastLines = n;
+        ln.textContent = Array.from({ length: n }, (_, i) => i + 1).join('\n');
+      }
+    };
+    const alive = () => !closed && filePanels.get(path) === fp && !signal?.aborted;
+    const waitMs = (ms) => new Promise((res) => {
+      if (!alive()) return res();
+      const id = setTimeout(res, ms);
+      signal?.addEventListener('abort', () => { clearTimeout(id); res(); }, { once: true });
+    });
+    const runAnim = (dur, draw) => new Promise((res) => {
+      const t0 = performance.now();
+      const tick = (now) => {
+        if (!alive()) return res();
+        const k = Math.min(1, (now - t0) / Math.max(1, dur));
+        draw(k);
+        if (k < 1) requestAnimationFrame(tick);
+        else res();
+      };
+      requestAnimationFrame(tick);
+    });
+
+    fp.animating = true;
+    ta.readOnly = true;
+    fp.el.classList.add('ai-edit');
+    scrollToLine(baseLine);
+
+    try {
+      // Pha 1: Làm nổi bật đoạn code cũ rồi xoá dần từ cuối lên đầu
+      if (oldPart.length && alive()) {
+        hl.innerHTML = `${preHtml}<span class="ai-del-seg">${esc(oldPart)}</span>${sufHtml}`;
+        await waitMs(320);
+        const delDur = Math.min(850, Math.max(300, oldPart.length * 4));
+        await runAnim(delDur, (k) => {
+          const rem = Math.max(0, Math.round(oldPart.length * (1 - k)));
+          const seg = oldPart.slice(0, rem);
+          const curTxt = prefix + seg + suffix;
+          ta.value = curTxt;
+          syncLines(curTxt);
+          hl.innerHTML = `${preHtml}${seg ? `<span class="ai-del-seg">${esc(seg)}</span>` : ''}<span class="ai-cur del"></span>${sufHtml}`;
+          scrollToLine(baseLine + seg.split('\n').length - 1);
+        });
+      }
+
+      // Pha 2: Gõ dần code mới với con trỏ neon xanh
+      if (newPart.length && alive()) {
+        const addDur = Math.min(1400, Math.max(420, newPart.length * 6));
+        await runAnim(addDur, (k) => {
+          const written = Math.round(newPart.length * k);
+          const seg = newPart.slice(0, written);
+          const curTxt = prefix + seg + suffix;
+          ta.value = curTxt;
+          syncLines(curTxt);
+          hl.innerHTML = `${preHtml}<span class="ai-add-seg">${highlightCode(seg, path)}</span><span class="ai-cur add"></span>${sufHtml}`;
+          scrollToLine(baseLine + seg.split('\n').length - 1);
+        });
+      }
+
+      // Pha 3: Giữ highlight nhẹ đoạn vừa viết rồi hoàn tất (giữ nguyên orig là bản remote để hiện Revert / Push!)
+      if (alive()) {
+        const remoteOrig = fp.tab.orig !== undefined ? fp.tab.orig : (st.shas[path] ? before : '');
+        fp.tab.orig = remoteOrig;
+        fp.tab.text = after;
+        fp.tab.localNew = !st.shas[path];
+        ta.value = after;
+        syncLines(after);
+        if (newPart.length) {
+          hl.innerHTML = `${preHtml}<span class="ai-add-seg">${highlightCode(newPart, path)}</span>${sufHtml}`;
+          await waitMs(550);
+        }
+        if (alive()) {
+          hl.innerHTML = highlightCode(after, path);
+          const dirtyNow = isTabDirty(fp.tab);
+          const stat = fp.el.querySelector('[data-stat]');
+          if (stat) stat.textContent = `${after.split('\n').length}L · ${dirtyNow ? 'unpushed' : 'synced'}`;
+          renderPushBar();
+        }
+      }
+    } finally {
+      ta.readOnly = false;
+      fp.animating = false;
+      st.work = { path, until: performance.now() + 2500 };
+    }
   }
   $('#ws-openall').onclick = () => {
     [...$('#ws-files').querySelectorAll('.file')].map((e) => e.dataset.file).slice(0, 12).forEach(openFilePanel);
@@ -1301,9 +1597,9 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
     if (tab.loading) { bar.innerHTML = ''; wrap.innerHTML = '<div class="empty">Loading...</div>'; return; }
     if (tab.error) { bar.innerHTML = ''; wrap.innerHTML = `<div class="empty err">${esc(tab.error)}</div>`; return; }
     if (tab.binary) { bar.innerHTML = `<span class="muted">${esc(tab.path)}</span>`; wrap.innerHTML = tab.image ? `<div class="imgview"><img src="${tab.image}" alt="${esc(tab.path)}" draggable="false"></div>` : `<div class="empty">Binary file (${tab.size} bytes), preview unavailable.</div>`; return; }
-    const isDirty = tab.localNew || tab.text !== tab.orig;
+    const isDirty = isTabDirty(tab);
     bar.innerHTML = `<span class="muted grow" id="ws-stat">${esc(tab.path)} · ${tab.text.split('\n').length} lines · ${isDirty ? 'unpushed (IndexedDB)' : 'synced'}</span>
-      <button type="button" id="ws-revert" ${isDirty ? '' : 'disabled'}>${tab.localNew ? 'Delete draft' : 'Revert'}</button><button type="button" class="primary" id="ws-commit" ${visiblePendingCount() ? '' : 'disabled'}>Push</button>`;
+      <button type="button" id="ws-revert" ${isDirty ? '' : 'hidden'} ${pushing || !isDirty ? 'disabled' : ''}>${tab.localNew ? 'Delete draft' : 'Revert'}</button><button type="button" class="primary" id="ws-commit" ${isDirty ? '' : 'hidden'} ${pushing || !isDirty ? 'disabled' : ''}>Push</button>`;
     const lines = () => Array.from({ length: tab.text.split('\n').length }, (_, i) => i + 1).join('\n');
     wrap.innerHTML = `<pre class="ln" id="ws-ln">${lines()}</pre><textarea id="ws-ta" spellcheck="false" wrap="off"></textarea>`;
     if (st.revealed !== tab.path) { // mở file mới: code lộ ra từ trên xuống theo từng dòng
@@ -1318,10 +1614,12 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
     ta.oninput = () => {
       tab.text = ta.value; ln.textContent = lines();
       scheduleFileDraft(tab);
-      const dirtyNow = tab.localNew || tab.text !== tab.orig;
+      const dirtyNow = isTabDirty(tab);
       $('#ws-stat').textContent = `${tab.path} · ${tab.text.split('\n').length} lines · ${dirtyNow ? 'unpushed (IndexedDB)' : 'synced'}`;
-      $('#ws-revert').disabled = !dirtyNow;
-      $('#ws-commit').disabled = !visiblePendingCount();
+      const revEl = $('#ws-revert');
+      if (revEl) { revEl.hidden = !dirtyNow; revEl.disabled = pushing || !dirtyNow; }
+      const commitBtn = $('#ws-commit');
+      if (commitBtn) { commitBtn.hidden = !dirtyNow; commitBtn.disabled = pushing || !dirtyNow; }
       renderTabs();
     };
     ta.onkeydown = (e) => {
@@ -1366,6 +1664,12 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
       return `Working branch: ${st.branch}${openList.length ? `; Open file panels on screen: ${openList.join(', ')}` : '; No file panels currently open'}`;
     },
     openFile: (path) => (st.multi ? openFilePanel(path) : openFile(path)),
+    animateEdit: ({ path, before = '', after = '', signal } = {}) => animateAiEdit(path, before, after, signal),
+    localListFiles: () => st.files.map((f) => f.path),
+    localReadFile: (path) => readLocalFile(path),
+    localStageWrite: (path, content) => stageLocalWrite(path, content),
+    localStageMkdir: (dir) => stageLocalMkdir(dir),
+    localStageDelete: (path) => stageLocalDelete(path),
     closeFile: (path) => {
       if (path === '*') [...filePanels.keys()].forEach(closeFilePanel);
       else { closeFilePanel(path); if (st.open.some((x) => x.path === path)) closeTab(path); }
@@ -1383,14 +1687,14 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
       treeTimer = setTimeout(async () => {
         await Promise.all([loadTree(), loadBranches()]);
         for (const t of st.open) if (t.path === path || !path) await reloadFile(t.path);
-        for (const f of filePanels.values()) if (f.tab.path === path || !path) await loadPanel(f);
+        for (const f of filePanels.values()) if ((f.tab.path === path || !path) && !f.animating) await loadPanel(f);
         refreshRun();
       }, 800);
       if (kind === 'mkdir' && path) {
         const ps = path.split('/');
         for (let i = 1; i <= ps.length; i++) st.open_dirs.add(ps.slice(0, i).join('/'));
       }
-      if (kind === 'write' && !isKeepFile(path)) setTimeout(() => (st.multi ? openFilePanel(path) : openFile(path).then(() => reloadFile(path))), 1200); // hiện luôn code AI vừa sửa
+      if (kind === 'write' && !isKeepFile(path)) setTimeout(() => { if (!filePanels.has(path)) (st.multi ? openFilePanel(path) : openFile(path).then(() => reloadFile(path))); }, 1200); // hiện luôn code AI vừa sửa
       if (kind === 'delete') { const t = st.open.find((x) => x.path === path); if (t) closeTab(path); closeFilePanel(path); }
     },
   });
@@ -1400,18 +1704,31 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
   let lastD = '', lastRow = null;
   const linkLoop = () => {
     if (closed) return;
-    const tree = $('.ws-tree'), filesEl = $('#ws-files'), core = $('.hn-core'), svg = $('.ws-link');
+    const tree = $('.ws-tree'), filesEl = $('#ws-files'), hubEl = $('#ws-wire-hub'), core = $('.hn-core'), svg = $('.ws-link');
     if (tree && filesEl && core && svg) {
       const now = performance.now();
       const path = st.work && now < st.work.until ? st.work.path : st.active;
       const row = path ? [...filesEl.querySelectorAll('.fn.file')].find((r) => r.dataset.file === path) : null;
       if (row !== lastRow) { lastRow?.classList.remove('touch'); row?.classList.add('touch'); lastRow = row; }
       let d = '';
-      if (row) {
+      if (path) {
         const c = offIn(core, tree), cy = c.y + core.offsetHeight / 2;
-        const f = offIn(filesEl, tree), r = offIn(row, tree), W = tree.offsetWidth, gx = -12;
-        const ry = Math.max(f.y + 6, Math.min(f.y + filesEl.clientHeight - 6, r.y - filesEl.scrollTop + row.offsetHeight / 2));
-        const pad = parseFloat(row.style.paddingLeft) || 8, endX = Math.max(f.x + 2, f.x + pad - 3);
+        const f = offIn(filesEl, tree), W = tree.offsetWidth, gx = -12;
+        let ry, endX;
+        const rTop = row ? offIn(row, tree).y - filesEl.scrollTop + row.offsetHeight / 2 : -1;
+        const rowInView = row && rTop >= f.y + 4 && rTop <= f.y + filesEl.clientHeight - 4;
+        if (rowInView) {
+          ry = rTop;
+          const pad = parseFloat(row.style.paddingLeft) || 8;
+          endX = Math.max(f.x + 2, f.x + pad - 3);
+        } else if (hubEl && !hubEl.hidden) {
+          const h = offIn(hubEl, tree);
+          ry = h.y + hubEl.offsetHeight / 2;
+          endX = Math.max(f.x + 2, h.x + 4);
+        } else {
+          ry = f.y + Math.max(6, filesEl.clientHeight - 6);
+          endX = f.x + 6;
+        }
         d = `M${c.x},${cy}H${gx}V${ry}H${endX}`;
         svg.setAttribute('viewBox', `0 0 ${W} ${tree.offsetHeight}`);
       }
@@ -1494,25 +1811,27 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
     pts.reverse();
     return pts.filter((p, k) => k === 0 || k === pts.length - 1 || !((pts[k - 1].x === p.x && p.x === pts[k + 1].x) || (pts[k - 1].y === p.y && p.y === pts[k + 1].y)));
   }
-  // rê chuột vào khung file hoặc vào dòng file đã mở: dây của file đó sáng lên
+  // rê chuột vào khung file, dòng file đã mở, hoặc chip ở khu vực nối chung: dây của file đó sáng lên
   let hoverPath = null;
   const onHover = (e) => {
     const t = e.target;
     const row = t?.closest?.('.fn.file');
     if (row) { hoverPath = row.dataset.file; return; }
+    const chip = t?.closest?.('[data-hub-file]');
+    if (chip) { hoverPath = chip.dataset.hubFile; return; }
     hoverPath = null;
     for (const fp of filePanels.values()) if (fp.el.contains(t)) { hoverPath = fp.tab.path; break; }
   };
   window.addEventListener('pointermove', onHover);
   window.addEventListener('pointerleave', () => { hoverPath = null; });
-  let lastObs = [], lastMove = 0;
+  let lastObs = [], lastMove = 0, lastHubSig = '';
   const wireLoop = () => {
     if (closed) { wires.remove(); stubs.remove(); return; }
-    const filesEl = $('#ws-files');
+    const filesEl = $('#ws-files'), hubEl = $('#ws-wire-hub');
     const on = sp.isActive() && filesEl;
     wires.style.display = stubs.style.display = on ? '' : 'none';
     if (on) {
-      const fr = filesEl.getBoundingClientRect();
+      let fr = filesEl.getBoundingClientRect();
       const t0 = performance.now(), fcx = (fr.left + fr.right) / 2;
       const raw = els.map((e) => { const r = e.getBoundingClientRect(); return { l: r.left, r: r.right, t: r.top, b: r.bottom }; });
       const cur = raw.map((r) => ({ l: r.l - 5, r: r.r + 5, t: r.t - 5, b: r.b + 5 }));
@@ -1521,16 +1840,56 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
       const obs = lastObs;
       const sig = obs.map((o) => Math.round(o.l) + ',' + Math.round(o.t) + ',' + Math.round(o.r) + ',' + Math.round(o.b)).join(';');
       const reveal = (fp) => { fp.revealed = true; fp.wire && (fp.wire.style.strokeDasharray = fp.wire.style.strokeDashoffset = ''); fp.el.classList.remove('pn-wait'); fp.el.style.setProperty('--pd', '0s'); fp.el.classList.add('pn-in'); };
+      // phân loại file đang hiện trong cây thư mục và file bị ẩn (do mở khung chat, cuộn danh sách, gập thư mục, hoặc lọc)
+      const hiddenFps = [];
+      for (const fp of filePanels.values()) {
+        const row = fp.row?.isConnected ? fp.row : (fp.row = filesEl.querySelector('.fn.file[data-file="' + CSS.escape(fp.tab.path) + '"]'));
+        const rr = row ? row.getBoundingClientRect() : null;
+        const rMid = rr ? rr.top + rr.height / 2 : -1;
+        fp.inView = !!(rr && rr.height > 0 && fr.height > 8 && rMid >= fr.top + 2 && rMid <= fr.bottom - 2);
+        fp.rr = rr;
+        if (!fp.inView) hiddenFps.push(fp);
+      }
+      if (hubEl) {
+        const hubSig = hiddenFps.map((fp) => `${fp.tab.path}|${fp.color || ''}`).join('\n');
+        if (hubSig !== lastHubSig) {
+          lastHubSig = hubSig;
+          hubEl.hidden = hiddenFps.length === 0;
+          if (hiddenFps.length) {
+            hubEl.innerHTML = `<span class="hub-lbl">◈ ${hiddenFps.length} hidden</span><div class="hub-chips">${hiddenFps.map((fp) => `<button type="button" class="hub-chip" data-hub-file="${esc(fp.tab.path)}" title="${esc(fp.tab.path)}" style="--hc:${fp.color || 'var(--ac)'}">${esc(fp.tab.path.split('/').pop())}</button>`).join('')}</div>`;
+            hubEl.querySelectorAll('[data-hub-file]').forEach((btn) => {
+              btn.onclick = (e) => {
+                e.stopPropagation();
+                const p = btn.dataset.hubFile;
+                const target = filePanels.get(p);
+                if (target) u.raisePanel(target.o);
+                const ps = p.split('/');
+                for (let i = 1; i < ps.length; i++) st.open_dirs.add(ps.slice(0, i).join('/'));
+                renderTree();
+                const r = filesEl.querySelector('.fn.file[data-file="' + CSS.escape(p) + '"]');
+                r?.scrollIntoView({ block: 'nearest' });
+              };
+            });
+          } else {
+            hubEl.innerHTML = '';
+          }
+          fr = filesEl.getBoundingClientRect();
+        }
+      }
+      const hr = hubEl && !hubEl.hidden ? hubEl.getBoundingClientRect() : null;
+      const hubAnchor = hr && hr.height > 0 ? hr : { left: fr.left, right: fr.right, top: fr.bottom - 8, bottom: fr.bottom, height: 8 };
       // làn riêng cho từng dây ở mép danh sách: dây đi lên/xuống xếp làn sao cho không cắt nhau, không chạy chồng
       const pre = [];
       for (const fp of filePanels.values()) {
-        const row = fp.row?.isConnected ? fp.row : (fp.row = filesEl.querySelector('.fn.file[data-file="' + CSS.escape(fp.tab.path) + '"]'));
         const bar = fp.el.querySelector('.holo-bar');
-        if (!row || !bar) { fp.pre = null; continue; }
-        const rr = row.getBoundingClientRect(), br = bar.getBoundingClientRect();
+        if (!bar) { fp.pre = null; continue; }
+        const br = bar.getBoundingClientRect();
         const cx = (br.left + br.right) / 2, centered = Math.abs(cx - fcx) < fr.width * 0.75;
         const side = centered ? 1 : cx < fcx ? -1 : 1;
-        const sy = Math.max(fr.top + 4, Math.min(fr.bottom - 4, rr.top + rr.height / 2)), ty = br.top + br.height / 2;
+        const sy = fp.inView
+          ? Math.max(fr.top + 4, Math.min(fr.bottom - 4, fp.rr.top + fp.rr.height / 2))
+          : hubAnchor.top + hubAnchor.height / 2;
+        const ty = br.top + br.height / 2;
         pre.push(fp.pre = { fp, side, centered, sy, ty, up: ty < sy });
       }
       for (const side of [-1, 1]) for (const up of [true, false]) {
@@ -1540,14 +1899,19 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
       for (const fp of filePanels.values()) {
         if (!fp.revealed && t0 - fp.born > 3000) reveal(fp); // phòng khi không có dòng file để nối dây: vẫn hiện khung
         const w = fp.wire || (fp.wire = (() => { const p = document.createElementNS(NS, 'path'); p.setAttribute('class', 'lk-base wire'); wires.appendChild(p); return p; })());
-        const row = fp.row?.isConnected ? fp.row : (fp.row = filesEl.querySelector('.fn.file[data-file="' + CSS.escape(fp.tab.path) + '"]'));
         const bar = fp.el.querySelector('.holo-bar');
-        if (!row || !bar) { w.setAttribute('d', ''); fp.wdSet = ''; for (const k of ['stub', 'pulse', 'pulseStub']) if (fp[k]) fp[k].style.display = 'none'; continue; } // dòng file bị ẩn/gập: ẩn luôn đoạn ngắn và xung điện, không để sót lại giữa màn hình
-        const rr = row.getBoundingClientRect(), br = bar.getBoundingClientRect();
+        if (!bar) { w.setAttribute('d', ''); fp.wdSet = ''; for (const k of ['stub', 'pulse', 'pulseStub']) if (fp[k]) fp[k].style.display = 'none'; continue; }
+        const br = bar.getBoundingClientRect();
         const side = fp.pre?.side ?? ((br.left + br.right) / 2 < fcx ? -1 : 1); // khung nằm bên trái hay phải danh sách (khung ở cột giữa: đi mép phải)
-        rng.selectNodeContents(row.querySelector('.fn-lbl') || row);
-        const lsx = side > 0 ? Math.min(fr.right - 4, rng.getBoundingClientRect().right + 4) : fr.left + 4;
-        const lsy = Math.max(fr.top + 4, Math.min(fr.bottom - 4, rr.top + rr.height / 2));
+        let lsx, lsy;
+        if (fp.inView && fp.row && fp.rr) {
+          rng.selectNodeContents(fp.row.querySelector('.fn-lbl') || fp.row);
+          lsx = side > 0 ? Math.min(fr.right - 4, rng.getBoundingClientRect().right + 4) : fr.left + 4;
+          lsy = Math.max(fr.top + 4, Math.min(fr.bottom - 4, fp.rr.top + fp.rr.height / 2));
+        } else {
+          lsx = side > 0 ? hubAnchor.right - 2 : hubAnchor.left + 2;
+          lsy = hubAnchor.top + hubAnchor.height / 2;
+        }
         const ltx = fp.pre?.centered ? (side > 0 ? br.right : br.left) : (side > 0 ? br.left : br.right), lty = br.top + br.height / 2;
         const live = [lsx, lsy, ltx, lty];
         // zoom/cuộn không gian = phép co giãn đồng dạng + tịnh tiến của toàn bộ bố cục: giữ nguyên TUYẾN dây đã định tuyến, chỉ biến đổi toạ độ (không đổi đường, không nhấp nháy khi zoom)
@@ -1588,8 +1952,8 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
         fp.curPts = tpts || fp.rpts || quickPts;
         const st2 = fp.stub || (fp.stub = (() => { const p = document.createElementNS(NS, 'path'); p.setAttribute('class', 'lk-base wire'); stubs.appendChild(p); return p; })());
         let stubD = 'M' + sx + ',' + sy + 'H' + (side > 0 ? fr.right + 3 : fr.left - 3);
-        if (side > 0) {
-          const acts = row.querySelector('.dir-acts');
+        if (fp.inView && fp.row && side > 0) {
+          const acts = fp.row.querySelector('.dir-acts');
           if (acts && acts.offsetWidth > 0) {
             // Khi đang hover hiện nút (→ ×): ngắt đoạn dây qua vùng nút để dây không đè lên nút
             const ar = acts.getBoundingClientRect();
@@ -1607,7 +1971,7 @@ export function openWorkspace(u, pos, repo, gh, hooks) {
           if (k >= 1) reveal(fp);
         }
         if (fp.wcSet !== fp.color) { fp.wcSet = fp.color; w.style.stroke = fp.color; }
-        w.style.opacity = rr.top < fr.top - 2 || rr.bottom > fr.bottom + 2 ? 0.35 : 1;
+        w.style.opacity = fp.inView ? 1 : 0.85;
         const hot = st.work?.path === fp.tab.path && performance.now() < st.work.until;
         const hl = hoverPath === fp.tab.path;
         w.classList.toggle('hl', hl); st2.classList.toggle('hl', hl);

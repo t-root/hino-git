@@ -144,31 +144,98 @@ export function mountAgent(host, repo, gh, hooks = {}) {
 
   const history = [];
   let busy = false, ctrl = null;
+  let lastTaskText = '', stayOnDefault = false;
   let repoPath = `/repos/${repo.full_name}`;
   const repoEl = root.querySelector('#hn-repo');
   const cur = () => hooks.getBranch?.() || repo.default_branch;
   const sendBtn = root.querySelector('#hn-send');
 
-  // Chưa có nhánh làm việc => (tuỳ thiết lập) tạo nhánh agent/<id> từ nhánh mặc định; mọi commit đi vào đó, không đụng nhánh chính
+  function suggestBranchName(text) {
+    const slug = String(text || '')
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/gi, 'd')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 36)
+      .replace(/-+$/, '');
+    const suffix = Date.now().toString(36).slice(-4);
+    return slug ? `task/${slug}-${suffix}` : `task/${Date.now().toString(36)}`;
+  }
+
+  function askCreateBranch(suggested, baseBranch) {
+    root.classList.remove('collapsed');
+    return new Promise((resolve) => {
+      const d = addMsg('hn-ask', `
+        <b>Create branch for this task?</b>
+        <div class="hn-br-ask">
+          <span class="muted">Currently on default branch <code>${esc(baseBranch)}</code>. Do you want to create a separate task branch?</span>
+          <input type="text" data-br-name value="${esc(suggested)}" spellcheck="false" />
+          <div class="hn-br-acts">
+            <button type="button" class="primary" data-create>Create branch</button>
+            <button type="button" data-stay>Commit to ${esc(baseBranch)}</button>
+            <button type="button" class="danger" data-cancel>Cancel</button>
+          </div>
+        </div>`);
+      const inp = d.querySelector('[data-br-name]');
+      const finish = (res) => {
+        d.querySelectorAll('button, input').forEach((el) => (el.disabled = true));
+        resolve(res);
+      };
+      const submitCreate = () => {
+        const name = String(inp.value || '').trim().replace(/\s+/g, '-').replace(/^\/+|\/+$/g, '');
+        if (!name) { inp.focus(); return; }
+        finish({ action: 'create', branch: name });
+      };
+      d.querySelector('[data-create]').onclick = submitCreate;
+      inp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); submitCreate(); } };
+      d.querySelector('[data-stay]').onclick = () => finish({ action: 'stay' });
+      d.querySelector('[data-cancel]').onclick = () => finish({ action: 'cancel' });
+      if (ctrl?.signal) {
+        const onAbort = () => finish({ action: 'cancel' });
+        if (ctrl.signal.aborted) onAbort();
+        else ctrl.signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+  }
+
+  // Khi đang ở nhánh mặc định: tuỳ thiết lập sẽ hỏi người dùng có muốn tạo nhánh riêng cho task không, hoặc tự tạo, hoặc commit thẳng
   async function ensureBranch() {
-    if (cur() !== repo.default_branch || getCfg().workBranch === 'default') return;
+    const mode = getCfg().workBranch;
+    if (cur() !== repo.default_branch || mode === 'default' || stayOnDefault) return true;
     let base;
     try { base = await gh(`${repoPath}/git/ref/heads/${encodeURIComponent(repo.default_branch)}`); } catch (e) {
-      if (/^(404|409)\b/.test(e.message)) return; // repo trống chưa có commit đầu tiên: commit thẳng vào nhánh mặc định
+      if (/^(404|409)\b/.test(e.message)) return true; // repo trống chưa có commit đầu tiên: commit thẳng vào nhánh mặc định
       throw e;
     }
-    const name = `agent/${Date.now().toString(36)}`;
+    const suggested = suggestBranchName(lastTaskText);
+    let name = suggested;
+    if (mode !== 'auto' && !isAuto()) {
+      const choice = await askCreateBranch(suggested, repo.default_branch);
+      if (choice.action === 'cancel') return false;
+      if (choice.action === 'stay') {
+        stayOnDefault = true;
+        addMsg('hn-tool', `Continuing directly on ${esc(repo.default_branch)}`);
+        return true;
+      }
+      name = choice.branch;
+    }
     await gh(`${repoPath}/git/refs`, { method: 'POST', body: JSON.stringify({ ref: `refs/heads/${name}`, sha: base.object.sha }) });
     hooks.setBranch?.(name);
     addMsg('hn-tool', `Created branch ${esc(name)}`);
+    return true;
   }
 
   function buildSystem(cfg) {
-    const ask = cfg.approveWrites && !isAuto() ? 'Mỗi thay đổi ghi/sửa/xoá/chạy workflow/mở PR đều cần người dùng duyệt' : 'Ghi/sửa file được commit ngay không cần hỏi; xoá file/chạy workflow/mở PR (nếu được bật) có thể cần người dùng duyệt';
-    const branch = cfg.workBranch === 'default' ? `Commit thẳng vào nhánh "${cur()}" (không tạo nhánh riêng).` : 'Lần ghi đầu tiên (khi đang ở nhánh mặc định) tự tạo nhánh agent/…; khi sửa xong hãy gọi open_pull_request.';
+    const ask = cfg.approveWrites && !isAuto() ? 'Mỗi thay đổi ghi/sửa/xoá/chạy workflow/mở PR đều cần người dùng duyệt' : 'Ghi/sửa/tạo/xoá file được lưu vào repo local trên trình duyệt (IndexedDB) để người dùng xem diff, Revert hoặc bấm Push lên GitHub; xoá file/chạy workflow/mở PR (nếu được bật) có thể cần người dùng duyệt';
+    const branch = cfg.workBranch === 'default'
+      ? `Làm việc thẳng trên nhánh "${cur()}" (không tạo nhánh riêng).`
+      : cfg.workBranch === 'auto'
+        ? 'Lần ghi đầu tiên (khi đang ở nhánh mặc định) tự tạo nhánh task/…; khi sửa xong hãy nhắc người dùng Push (và có thể gọi open_pull_request sau khi đã push).'
+        : 'Lần ghi đầu tiên khi đang ở nhánh mặc định sẽ hỏi người dùng có muốn tạo nhánh riêng cho task hay làm thẳng trên nhánh mặc định; mọi thay đổi file được lưu vào repo local (IndexedDB) để người dùng tự bấm Push hoặc Revert.';
     return `Bạn là HINO, trợ lý lập trình trong ứng dụng HINO Git, làm việc trên repo GitHub "${repo.full_name}" (nhánh mặc định "${repo.default_branch}", nhánh làm việc HIỆN TẠI là "${cur()}" — luôn dùng và trả lời theo nhánh hiện tại này vì người dùng có thể đổi nhánh trực tiếp trên giao diện bất cứ lúc nào). Trả lời bằng tiếng Việt, ngắn gọn.
-Làm việc như một agent lập trình: tự khám phá cấu trúc repo (list_files, search_files), đọc code liên quan trước khi sửa (read_file, ưu tiên đọc theo đoạn với start_line/end_line), không bịa nội dung file chưa đọc. Khi chỉ sửa một phần hãy dùng edit_file (old_string phải khớp chính xác và duy nhất — đọc lại đoạn đó ngay trước khi sửa); chỉ dùng write_file cho file mới hoặc viết lại gần hết file, và khi đó gửi toàn bộ nội dung. Có thể sửa nhiều file trong một lượt. Mỗi commit cần message rõ ràng.
-${branch} ${ask}; nếu bị từ chối thì dừng và hỏi lại. Sau khi push, dùng latest_runs/run_logs để kiểm tra build và tự sửa nếu lỗi. Trình duyệt không có shell nên "chạy" nghĩa là kích hoạt GitHub Actions.${cfg.extra.trim() ? `\n\nChỉ dẫn riêng của người dùng:\n${cfg.extra.trim()}` : ''}`;
+Làm việc như một agent lập trình: tự khám phá cấu trúc repo (list_files, search_files), đọc code liên quan trước khi sửa (read_file, ưu tiên đọc theo đoạn với start_line/end_line), không bịa nội dung file chưa đọc. Khi chỉ sửa một phần hãy dùng edit_file (old_string phải khớp chính xác và duy nhất — đọc lại đoạn đó ngay trước khi sửa); chỉ dùng write_file cho file mới hoặc viết lại gần hết file, và khi đó gửi toàn bộ nội dung. Có thể sửa nhiều file trong một lượt.
+${branch} ${ask}; nếu bị từ chối thì dừng và hỏi lại. Sau khi người dùng Push, có thể dùng latest_runs/run_logs để kiểm tra build và tự sửa nếu lỗi. Trình duyệt không có shell nên "chạy" nghĩa là kích hoạt GitHub Actions.${cfg.extra.trim() ? `\n\nChỉ dẫn riêng của người dùng:\n${cfg.extra.trim()}` : ''}`;
   }
 
   async function askKey(force) {
@@ -247,6 +314,14 @@ ${branch} ${ask}; nếu bị từ chối thì dừng và hỏi lại. Sau khi pu
     return txt;
   }
   async function readText(path) {
+    if (hooks.localReadFile) {
+      const local = await hooks.localReadFile(path);
+      if (local) {
+        if (local.deleted) throw new Error(`File "${path}" đã bị đánh dấu xoá ở bản local.`);
+        if (local.binary) return { binary: true };
+        return { text: local.text, sha: local.sha || '', local: !!local.local };
+      }
+    }
     const f = await gh(`${repoPath}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(cur())}`);
     if (Array.isArray(f)) return { dir: f.map((x) => x.path) };
     let text;
@@ -265,7 +340,7 @@ ${branch} ${ask}; nếu bị từ chối thì dừng và hỏi lại. Sau khi pu
       case 'list_files': {
         log(`Liệt kê file${input.dir ? ` trong ${input.dir}` : ''}`);
         const dir = (input.dir || '').replace(/^\/+/, '');
-        const all = (await treeBlobs()).map((x) => x.path);
+        const all = hooks.localListFiles ? hooks.localListFiles() : (await treeBlobs()).map((x) => x.path);
         const real = all.filter((p) => !isKeepFile(p));
         const emptyDirs = all
           .filter((p) => isKeepFile(p) && p !== KEEP_FILE)
@@ -343,21 +418,48 @@ ${branch} ${ask}; nếu bị từ chối thì dừng và hỏi lại. Sau khi pu
         if (count > 1 && !input.replace_all) return `old_string xuất hiện ${count} lần. Hãy thêm ngữ cảnh xung quanh để duy nhất, hoặc đặt replace_all=true.`;
         const next = input.replace_all ? r.text.split(old).join(neu) : r.text.replace(old, () => neu);
         if (!(await approveWrite(`Sửa ${input.path}`, `Commit: ${input.message}\n\n--- cũ\n${old}\n+++ mới\n${neu}`))) return 'Người dùng từ chối.';
+        if (!(await ensureBranch())) return 'Người dùng huỷ thao tác ghi.';
+        if (hooks.localStageWrite) {
+          log(`Sửa local: ${input.path} (${count} chỗ)`);
+          await hooks.animateEdit?.({ path: input.path, before: r.text, after: next, signal: ctrl?.signal });
+          const stRes = await hooks.localStageWrite(input.path, next);
+          log(`Đã lưu vào repo local (${stRes.status === 'clean' ? 'không đổi so với GitHub' : 'chờ Push'})`);
+          return stRes.status === 'clean'
+            ? `Đã sửa ${count} chỗ (nội dung trùng bản trên GitHub).`
+            : `Đã sửa ${count} chỗ và lưu vào repo local (IndexedDB). Người dùng có thể xem diff, Revert hoặc bấm Push để đẩy lên nhánh ${cur()}.`;
+        }
         log(`Tự động push: ${input.message} → ${input.path} (${count} chỗ)`);
-        await ensureBranch();
         const f = await readText(input.path); // lấy sha đúng của nhánh làm việc (có thể vừa tạo)
-        const w = await gh(`${repoPath}/contents/${enc(input.path)}`, { method: 'PUT', body: JSON.stringify({ message: input.message, content: b64enc(next), branch: cur(), sha: f.sha }) });
+        const [w] = await Promise.all([
+          gh(`${repoPath}/contents/${enc(input.path)}`, { method: 'PUT', body: JSON.stringify({ message: input.message, content: b64enc(next), branch: cur(), sha: f.sha }) }),
+          hooks.animateEdit?.({ path: input.path, before: r.text, after: next, signal: ctrl?.signal }),
+        ]);
         log(`Đã commit ${w.commit.sha.slice(0, 7)}`);
         hooks.onChange?.(input.path, 'write');
         return `Đã sửa ${count} chỗ, commit ${w.commit.sha}`;
       }
       case 'write_file': {
         if (!(await approveWrite(`Ghi ${input.path}`, `Commit: ${input.message}\n\n${input.content}`))) return 'Người dùng từ chối.';
+        if (!(await ensureBranch())) return 'Người dùng huỷ thao tác ghi.';
+        let sha, prevText = '';
+        try {
+          const prev = await readText(input.path);
+          if (!prev.dir && !prev.binary) { sha = prev.sha; prevText = prev.text || ''; }
+        } catch { /* file mới */ }
+        if (hooks.localStageWrite) {
+          log(`Ghi local: ${input.path}`);
+          if (!isKeepFile(input.path)) await hooks.animateEdit?.({ path: input.path, before: prevText, after: String(input.content ?? ''), signal: ctrl?.signal });
+          const stRes = await hooks.localStageWrite(input.path, String(input.content ?? ''));
+          log(`Đã lưu vào repo local (${stRes.status === 'clean' ? 'không đổi so với GitHub' : 'chờ Push'})`);
+          return stRes.status === 'clean'
+            ? `Nội dung ${input.path} trùng bản trên GitHub.`
+            : `Đã ghi ${input.path} vào repo local (IndexedDB). Người dùng có thể xem diff, Revert hoặc bấm Push để đẩy lên nhánh ${cur()}.`;
+        }
         log(`Tự động push: ${input.message} → ${input.path}`);
-        await ensureBranch();
-        let sha;
-        try { sha = (await gh(`${repoPath}/contents/${enc(input.path)}?ref=${encodeURIComponent(cur())}`)).sha; } catch { /* file mới */ }
-        const r = await gh(`${repoPath}/contents/${enc(input.path)}`, { method: 'PUT', body: JSON.stringify({ message: input.message, content: b64enc(input.content), branch: cur(), sha }) });
+        const [r] = await Promise.all([
+          gh(`${repoPath}/contents/${enc(input.path)}`, { method: 'PUT', body: JSON.stringify({ message: input.message, content: b64enc(input.content), branch: cur(), sha }) }),
+          !isKeepFile(input.path) ? hooks.animateEdit?.({ path: input.path, before: prevText, after: String(input.content ?? ''), signal: ctrl?.signal }) : null,
+        ]);
         if (!isKeepFile(input.path)) await cleanupAncestorGitkeeps(gh, repoPath, cur(), input.path);
         log(`Đã commit ${r.commit.sha.slice(0, 7)}`);
         hooks.onChange?.(input.path, 'write');
@@ -368,8 +470,13 @@ ${branch} ${ask}; nếu bị từ chối thì dừng và hỏi lại. Sau khi pu
         if (!dir) return 'Đường dẫn thư mục không hợp lệ.';
         const msg = input.message || `Create folder ${dir}`;
         if (!(await approveWrite(`Tạo thư mục ${dir}`, `Commit: ${msg}`))) return 'Người dùng từ chối.';
+        if (!(await ensureBranch())) return 'Người dùng huỷ thao tác ghi.';
+        if (hooks.localStageMkdir) {
+          log(`Tạo thư mục local: ${dir}`);
+          await hooks.localStageMkdir(dir);
+          return `Đã tạo thư mục ${dir} ở repo local (chờ Push).`;
+        }
         log(`Tạo thư mục ${dir}`);
-        await ensureBranch();
         const keepPath = `${dir}/${KEEP_FILE}`;
         let sha;
         try { sha = (await gh(`${repoPath}/contents/${enc(keepPath)}?ref=${encodeURIComponent(cur())}`)).sha; } catch { /* thư mục mới */ }
@@ -382,7 +489,12 @@ ${branch} ${ask}; nếu bị từ chối thì dừng và hỏi lại. Sau khi pu
       case 'delete_file': {
         if (!cfg.allowDelete) return 'Xoá file đang bị tắt trong thiết lập AI.';
         if (!(await approve(`Xoá ${input.path}`, `Commit: ${input.message}`))) return 'Người dùng từ chối.';
-        await ensureBranch();
+        if (!(await ensureBranch())) return 'Người dùng huỷ thao tác ghi.';
+        if (hooks.localStageDelete) {
+          log(`Xoá local: ${input.path}`);
+          await hooks.localStageDelete(input.path);
+          return `Đã đánh dấu xoá ${input.path} ở repo local (chờ Push).`;
+        }
         const f = await gh(`${repoPath}/contents/${enc(input.path)}?ref=${encodeURIComponent(cur())}`);
         const r = await gh(`${repoPath}/contents/${enc(input.path)}`, { method: 'DELETE', body: JSON.stringify({ message: input.message, sha: f.sha, branch: cur() }) });
         log(`Đã xoá, commit ${r.commit.sha.slice(0, 7)}`);
@@ -653,6 +765,24 @@ ${branch} ${ask}; nếu bị từ chối thì dừng và hỏi lại. Sau khi pu
     return msgs;
   }
 
+  function parseRetryMs(res, errJson, attempt) {
+    const hdr = Number(res.headers.get('retry-after')) || 0;
+    if (hdr > 0) return Math.min(65000, Math.ceil(hdr * 1000) + 500);
+    const details = errJson?.error?.details;
+    if (Array.isArray(details)) {
+      for (const d of details) {
+        if (typeof d?.retryDelay === 'string') {
+          const m = d.retryDelay.match(/([\d.]+)\s*s/i);
+          if (m) return Math.min(65000, Math.ceil(Number(m[1]) * 1000) + 1000);
+        }
+      }
+    }
+    const msg = String(errJson?.error?.message || errJson?.message || '');
+    const m = msg.match(/retry in\s+([\d.]+)\s*s/i);
+    if (m) return Math.min(65000, Math.ceil(Number(m[1]) * 1000) + 1000);
+    return Math.min(20000, 1500 * 2 ** attempt);
+  }
+
   // Gọi Google AI Studio (Gemini API): streaming SSE, function calling, tự thử lại khi 429/5xx
   let gCallId = 0;
   async function callGemini(cfg, onText, prov) {
@@ -694,14 +824,14 @@ ${branch} ${ask}; nếu bị từ chối thì dừng và hỏi lại. Sau khi pu
         body: JSON.stringify(body),
       });
       if (res.ok) break;
+      let errJson = null, msg = res.statusText;
+      try { errJson = await res.json(); msg = errJson?.error?.message || msg; } catch { /* không phải JSON */ }
       if ([429, 500, 502, 503, 504].includes(res.status) && attempt < cfg.retries) {
-        const wait = (Number(res.headers.get('retry-after')) || 0) * 1000 || Math.min(20000, 1500 * 2 ** attempt);
-        const note = addMsg('hn-tool', `API busy (${res.status}), retrying in ${Math.round(wait / 1000)}s (${attempt + 1}/${cfg.retries})`);
+        const wait = parseRetryMs(res, errJson, attempt);
+        const note = addMsg('hn-tool', `API busy (${res.status}), retrying in ${Math.ceil(wait / 1000)}s (${attempt + 1}/${cfg.retries})...`);
         await sleep(wait, ctrl.signal); note.remove();
         continue;
       }
-      let msg = res.statusText;
-      try { msg = (await res.json()).error?.message || msg; } catch { /* không phải JSON */ }
       throw new Error(`${res.status}: ${msg}`);
     }
     let fullText = '', finishReason = null;
@@ -936,6 +1066,7 @@ ${branch} ${ask}; nếu bị từ chối thì dừng và hỏi lại. Sau khi pu
   }
 
   async function turn(userText) {
+    lastTaskText = userText;
     const cfg = getCfg();
     const ctx = hooks.getContext?.();
     history.push({ role: 'user', content: ctx ? `[Ngữ cảnh: ${ctx}]\n${userText}` : userText });
@@ -1010,6 +1141,7 @@ ${branch} ${ask}; nếu bị từ chối thì dừng và hỏi lại. Sau khi pu
   textEl.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if (!busy) send(); } };
   return {
     onBranchChange: (name, fromAgent = false) => {
+      stayOnDefault = false;
       syncBrLabel();
       if (!fromAgent && history.length) {
         addMsg('hn-tool', `Switched working branch to ${esc(name)}`);
